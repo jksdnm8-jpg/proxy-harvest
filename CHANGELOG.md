@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.0.5
+
+2026-12-01
+
+### 主要变化
+
+- 来源信誉在历史样本达到 5 条后参与质量排序，使用 0.75–1.0 的保守系数，不改变突变源硬门禁。
+- 新增 `--redact-subscriptions`，将分享版订阅写入 `history/subscriptions-redacted/`，替换节点凭据为 `REDACTED`。
+- `dns_probe.py` 纳入 Python package，并提供 `dns-probe` 命令行入口。
+- CI 新增 macOS 回归任务；项目最低 Python 版本与 CI 统一为 3.10。
+- 补充信誉排序与凭据脱敏测试，回归测试共 222 项。
+
 ## v0.0.4
 
 2026-11-20

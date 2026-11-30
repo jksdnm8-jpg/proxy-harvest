@@ -686,6 +686,23 @@ class TestSecretResolution(unittest.TestCase):
         finally:
             shutil.rmtree(out, ignore_errors=True)
 
+    def test_redacted_subscription_replaces_node_credentials(self):
+        node = {"name": "a", "type": "tuic", "server": "h", "port": 443,
+                "uuid": "uuid-value", "password": "password-value", "_group": "tuic"}
+        out = tempfile.mkdtemp(prefix="ph-redacted-sub-")
+        try:
+            written = m.export_group_configs(["a"], {"a": node}, ["MATCH,PROXY"],
+                                             out_dir=out, redact_credentials=True)
+            self.assertTrue(written)
+            import yaml as _y
+            with open(os.path.join(out, "all.yaml"), encoding="utf-8") as f:
+                cfg = _y.safe_load(f)
+            proxy = cfg["proxies"][0]
+            self.assertEqual(proxy["uuid"], "REDACTED")
+            self.assertEqual(proxy["password"], "REDACTED")
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
+
 
 class TestStaleSubscriptions(unittest.TestCase):
     def test_zero_pass_group_removes_old_yaml(self):
@@ -1713,6 +1730,12 @@ class TestSourceState(unittest.TestCase):
         self.assertEqual(h["tampered"], 1)
         self.assertTrue(h["mutated"])
         self.assertLess(h["reputation"], 100)
+
+    def test_source_reputation_trust_needs_history_and_scales(self):
+        sid = m.source_id("https://src")
+        self.assertEqual(m.source_reputation_trust(sid, {sid: {"seen": 4, "reputation": 0}}), 1.0)
+        self.assertEqual(m.source_reputation_trust(sid, {sid: {"seen": 5, "reputation": 0}}), 0.75)
+        self.assertEqual(m.source_reputation_trust(sid, {sid: {"seen": 5, "reputation": 100}}), 1.0)
 
 
 class TestDnsConfig(unittest.TestCase):

@@ -1,12 +1,11 @@
 # Proxy Harvest
 
-`v0.0.4` · 代理订阅抓取、测速与 mihomo 配置落地工具。
+`v0.0.5` · 代理订阅抓取、测速与 mihomo 配置落地工具。
 
 从订阅源抓取节点，用临时 mihomo 实例测速并记录结果；需要时生成分组订阅，或写入 mihomo 配置。
 默认只读，只有显式 `--apply` / `--cron` 才会改动配置。
 
-> 平台：Windows / Linux / macOS。Windows 和 Ubuntu 上跑过 220 项测试；macOS 目前只做路径与进程处理的兼容，
-> 未做真实环境验证。运行需要 Python 3.9+、curl 和 mihomo。
+> 平台：Windows / Linux / macOS。Windows、Ubuntu 和 macOS CI 均运行回归测试；运行需要 Python 3.10+、curl 和 mihomo。
 > 没有可用上游节点时，健康检查只能覆盖失败和回滚路径。
 
 ## 功能
@@ -19,11 +18,13 @@
 - 配置落地：备份、预检、写入、临时实例健康检查，失败回滚
 - 历史记录：全量快照、采样、每日聚合和分组订阅
 - 来源隐私：快照、历史、采样和 `--json` 只记录来源 ID，不保存完整订阅 URL
+- 来源排序：历史样本达到门槛后，低信誉来源会以 0.75–1.0 的系数参与质量评分
+- 分享导出：`--redact-subscriptions` 生成将节点凭据替换为 `REDACTED` 的订阅副本
 - 机器可读：`--json` 输出；附带 mock 内核和兼容矩阵脚本，便于本地复现
 
 ## 依赖
 
-- Python 3.9+（推荐 3.10+）
+- Python 3.10+
 - `pyyaml>=6.0,<7.0`
 - [mihomo](https://github.com/MetaCubeX/mihomo)（Meta 内核，用于预检、测速与本地代理）；**要求 >= v1.19.12**。
   v1.19.11 及更早版本的 `rule-providers` 的 `file` 类型不校验路径，配合 `/configs` 写入可读取任意文件
@@ -116,7 +117,7 @@ python proxy_harvest.py --keep 10 --exit-info
 - 节点数相同、协议构成相同且样本 ≥ 10，但端点集合重合 < 50%（整份订阅被替换）
 
 首次运行只建立基线，不误报。命中突变的源仍参与测速，但其节点不会落地到生产配置，也不会进入 D 层导出。
-信誉分目前用于报告和突变门禁，**尚未**作为排序或准入硬门槛；这是 v0.2 的已知边界。
+信誉分仍不是硬准入门槛；历史样本不足 5 条的来源保持原始评分，样本足够后才作为排序系数使用。
 
 ## 配置落地与回滚
 
@@ -185,11 +186,11 @@ python -m unittest test_parse -v
 python test_parse.py
 ```
 
-单元测试 220 项；Windows 和 Ubuntu 上通过，Windows 跳过 1 个 POSIX 权限用例。覆盖 8 种协议解析器、host:port 与 IPv6、畸形输入容错、必填字段校验、
+单元测试 222 项；Windows、Ubuntu 和 macOS CI 运行回归，Windows 跳过 1 个 POSIX 权限用例。覆盖 8 种协议解析器、host:port 与 IPv6、畸形输入容错、必填字段校验、
 协议分组、质量评分、配置清洗/重名去重/端点去重、死节点末尾连续失败段、`--insecure` 传播、
 原子写入、传输层字段、SS 插件、hy2 混淆、`mihomo -t` 预检二分剔除、清理/归档/回滚安全、
 curl 参数加固、抓取体积上限、内容完整性（含未决三态）、出口信息解析与 trust 降权、DNS 配置、
-来源状态/突变检测、来源 URL 隐私、探测 URL 日志脱敏、mock 内核预检与临时实例、落地健康检查与回滚、配置生成层、OS 文件锁、
+来源状态/突变检测/信誉排序、来源 URL 隐私、探测 URL 日志脱敏、mock 内核预检与临时实例、落地健康检查与回滚、配置生成层、OS 文件锁、
 dry-run 写盘边界、保留名与零通过组订阅清理、临时实例 geo 数据复制、来源字段剥离与坏时间戳过滤。
 
 ```bash
@@ -318,6 +319,7 @@ python proxy_harvest.py --keep 15 --serial-verify
 | `--verify-content-text` | 期望响应体固定文本；与 sha256 二选一 |
 | `--verify-https-url` | 额外 HTTPS 探测地址；复用同一期望哈希 |
 | `--exit-info` | 深验时记录出口 IP/ASN/地理信息；默认关闭 |
+| `--redact-subscriptions` | 把导出订阅中的 `password` / `uuid` / `obfs-password` 替换为 `REDACTED`，写入 `history/subscriptions-redacted/` |
 | `--no-health-check` | 落地后跳过健康检查（默认开启，失败自动回滚） |
 | `--dns-mode explicit` | 写显式 `dns` 段；默认 `off` 沿用现状 |
 | `--dns-servers` | 显式 DNS 的 nameserver，逗号分隔 |
@@ -334,9 +336,9 @@ python proxy_harvest.py --keep 15 --serial-verify
 测试记录写入 `history/proxy-YYYYMM.jsonl`，含完整节点定义，供 `--inherit` 复活常青节点。
 `source-state.json` 保存每个源的节点数、协议构成、内容哈希和突变标记，用于下一轮对比。
 
-> **D 层导出包含第三方节点的凭据，仅限本机使用。** 不要把 `history/subscriptions/` 或生产
-> `config.yaml` 公开分发；如需分享，只分享节点数量/延迟等元数据。当前未实现“默认不导出”或
-> “导出时去凭据”，这是有意的兼容性取舍，使用前请自行控制。
+> D 层默认导出包含第三方节点的凭据，仅限本机使用。不要公开分发 `history/subscriptions/` 或生产
+> `config.yaml`。需要分享配置时使用 `--redact-subscriptions`；它会生成结构完整但凭据被替换的副本，
+> 该副本不能直接连接节点。
 
 ## 安全设计
 
@@ -349,6 +351,7 @@ python proxy_harvest.py --keep 15 --serial-verify
 - **cron 默认 split 规则**：国内流量直连，不会把本机所有程序都塞进代理
 - **突变源门禁**：被判定突变的源不落地、不导出
 - **来源 URL 隐私**：快照/历史/采样/状态/`--json` 只保存来源 ID，日志不打印订阅 URL 尾部
+- **分享订阅保护**：`--redact-subscriptions` 生成独立目录，避免把第三方节点凭据一并发出
 
 ## 安全边界与适用场景
 
@@ -357,7 +360,7 @@ python proxy_harvest.py --keep 15 --serial-verify
 - 节点运营者可以看到你的源 IP、目标域名 / TLS SNI、访问时间和流量特征；明文 HTTP 的内容、DNS 查询也可能被看到。HTTPS 内容本身有端到端加密，但目标是哪个站点仍然暴露。
 - **DNS 默认仍是“沿用现状”**。`--dns-mode explicit` 只是显式写出一段配置；默认 fake-ip + DoH 的实际行为已用 `dns_probe.py` 在真实 mihomo 上验证“查询命中本地 mock”，但不等于所有场景都不泄漏。需要严格 DNS 策略时，请自己指定可信 `nameserver` 并复测。
 - 内容完整性探测默认关闭，且只覆盖你指定的固定内容 URL；它不能证明整条链路没有被选择性篡改，也不能替代端到端加密。
-- 来源信誉分目前是报告和突变门禁，不是排序/准入硬门槛；首次运行没有基线，不会拦截。
+- 来源信誉分仍不是硬准入门槛；历史样本不足 5 条的来源保持原始评分，样本足够后才作为排序系数使用。
 - 落地健康检查使用同源临时实例，**不会重启/重载生产 mihomo**；生产进程需要你自行重启后新配置才生效。
 - `--cron` 的 split 规则只保证 `.cn` 后缀直连；其它域名（包括登录、支付、工作账号相关站点）仍然可能走免费节点。
 - 默认订阅经 `gh-proxy.com` 等第三方前缀，失败时会回退直连；内容哈希只用于检测“源内容是否变化/被篡改”，不是签名校验，不能证明发布者身份。
@@ -385,8 +388,8 @@ proxy_harvest.py   抓取/解析/测速/评分/存储/落地主流程
 configgen.py       配置生成层：端口、组、规则、DNS、凭据剥离
 mock_mihomo.py     假内核：-t 校验 + HTTP API/代理 stub，供测试/CI
 compat_matrix.py   内核兼容矩阵：固定用例 × 多个内核
-dns_probe.py       DNS 实测：本地 DNS/HTTP mock + 真实 mihomo
-test_parse.py      单元/集成测试（220 项）
+dns_probe.py       DNS 实测：本地 DNS/HTTP mock + 真实 mihomo（也提供 `dns-probe` 命令）
+test_parse.py      单元/集成测试（222 项）
 ```
 
 ## 许可

@@ -35,7 +35,7 @@
   130 用户中断
 """
 
-__version__ = "0.0.4"
+__version__ = "0.0.5"
 
 import argparse
 import base64
@@ -1822,6 +1822,28 @@ def source_health():
     return out
 
 
+def source_reputation_trust(source, health=None):
+    """Return a conservative 0.75-1.0 ranking multiplier from source history.
+
+    Unknown sources and sources with fewer than five historical observations
+    keep full trust. Reputation affects ranking only; mutation checks remain
+    the separate admission gate.
+    """
+    sid = source_key(source)
+    health = source_health() if health is None else health
+    item = health.get(sid) if isinstance(health, dict) else None
+    if not isinstance(item, dict) or _safe_int(item.get("seen")) < 5:
+        return 1.0
+    try:
+        reputation = float(item.get("reputation", 100))
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(reputation):
+        return 1.0
+    reputation = max(0.0, min(100.0, reputation))
+    return round(0.75 + 0.25 * reputation / 100.0, 4)
+
+
 def report_sources(health):
     if not health:
         return
@@ -2153,7 +2175,7 @@ def build_daily_aggregate():
 
 
 def export_group_configs(passed, by_name, rules, out_dir=None, insecure=False,
-                        dns=None):
+                        dns=None, redact_credentials=False):
     """D 层：分组订阅输出。每个协议组单独写一份 Clash 配置，
     方便客户端直接切换 SS 组 / Trojan 组。
 
@@ -2184,13 +2206,22 @@ def export_group_configs(passed, by_name, rules, out_dir=None, insecure=False,
             g = "other"
         grouped[g].append(p)
 
+    def write_subscription(path, proxies):
+        cfg = make_config(proxies, 2081, 9091, rules, secret="",
+                          insecure=insecure, dns=dns)
+        if redact_credentials:
+            for proxy in cfg.get("proxies", []):
+                for key in ("password", "uuid", "obfs-password"):
+                    if key in proxy:
+                        proxy[key] = "REDACTED"
+        write_yaml(path, cfg)
+
     written = []
     for g, ps in grouped.items():
         if not ps:
             continue
         path = os.path.join(out_dir, f"{g}.yaml")
-        write_yaml(path, make_config(ps, 2081, 9091, rules, secret="",
-                                     insecure=insecure, dns=dns))
+        write_subscription(path, ps)
         written.append((g, path, len(ps)))
 
     # 一份全量
@@ -2198,8 +2229,7 @@ def export_group_configs(passed, by_name, rules, out_dir=None, insecure=False,
         allp = [by_name[n] for n in clean_passed if n in by_name]
         if allp:
             path = os.path.join(out_dir, "all.yaml")
-            write_yaml(path, make_config(allp, 2081, 9091, rules, secret="",
-                                         insecure=insecure, dns=dns))
+            write_subscription(path, allp)
             written.append(("all", path, len(allp)))
 
     # 本轮零通过的协议组要清掉旧 {g}.yaml，否则订阅目录会一直留着
@@ -3424,6 +3454,8 @@ def main():
     ap.add_argument("--longevity", action="store_true", help="节点寿命统计（来自全量快照，看连续存活天数）")
     ap.add_argument("--no-snapshot", action="store_true", help="不落全量快照层")
     ap.add_argument("--no-subscriptions", action="store_true", help="不导出分组订阅配置")
+    ap.add_argument("--redact-subscriptions", action="store_true",
+                    help="另存一份凭据替换为 REDACTED 的分享版订阅")
     ap.add_argument("--cron", action="store_true",
                     help="一键全流程：抓取→测速→落地→清死节点→归档历史（等价于 --apply + 自动清理；"
                          "仍可用 --dry-run 阻止落地）")
@@ -3603,6 +3635,7 @@ def _run_main(args):
                 log(f"  ⚠ 源突变，拒绝落地：{source_label(sid)}（{reason}）")
         else:
             result["source_mutations"] = {}
+    source_health_snapshot = source_health()
 
     # 按协议组过滤
     if args.group != "all":
@@ -3826,7 +3859,11 @@ def _run_main(args):
                     prev_id = p.get("_id") or name
                     exit_changed = bool(prev_exit.get(prev_id) and exit_info.get("ip") and
                                         prev_exit.get(prev_id) != exit_info["ip"])
-                    trust = 1.0
+                    source_sid = source_key(p.get("_source_id") or p.get("_source", ""))
+                    source_health_item = source_health_snapshot.get(source_sid, {})
+                    source_trust = source_reputation_trust(
+                        source_sid, source_health_snapshot)
+                    trust = source_trust
                     if exit_changed:
                         trust *= 0.85
                     if country_match is False:
@@ -3859,6 +3896,8 @@ def _run_main(args):
                                  "exit_org": exit_info.get("org", ""),
                                  "country_match": country_match,
                                  "exit_changed": exit_changed,
+                                 "source_reputation": source_health_item.get("reputation"),
+                                 "source_trust": source_trust,
                                  "trust": round(trust, 2)})
                     extra = ""
                     if content_tampered:
@@ -3888,13 +3927,21 @@ def _run_main(args):
             else:
                 # 未深验：延迟通过即视为可用，评分只用延迟维度（实速给中性分）
                 for name, ms in ranked:
-                    sc = quality_score(ms, None)
+                    p = by_name.get(name, {})
+                    source_sid = source_key(p.get("_source_id") or p.get("_source", ""))
+                    source_health_item = source_health_snapshot.get(source_sid, {})
+                    source_trust = source_reputation_trust(
+                        source_sid, source_health_snapshot)
+                    sc = quality_score(ms, None, trust=source_trust)
                     score_of[name] = sc
-                    rows.append({"name": name, "type": by_name.get(name, {}).get("type", ""),
-                                 "server": by_name.get(name, {}).get("server", ""),
-                                 "port": by_name.get(name, {}).get("port", 0),
+                    rows.append({"name": name, "type": p.get("type", ""),
+                                 "server": p.get("server", ""),
+                                 "port": p.get("port", 0),
+                                 "source": source_sid,
                                  "delay_ms": ms, "http_code": None, "http_sec": None,
-                                 "ok": True, "score": sc, "grade": grade(sc)})
+                                 "ok": True, "score": sc, "grade": grade(sc),
+                                 "source_reputation": source_health_item.get("reputation"),
+                                 "source_trust": source_trust, "trust": source_trust})
                 passed = [n for n, _ in ranked]
 
             if len(passed) < args.min_pass:
@@ -3997,10 +4044,15 @@ def _run_main(args):
                                   by_name.get(n, {}).get("_source", ""))
                     not in source_mutations]
     if not args.no_subscriptions and not args.dry_run and export_names:
+        subscription_dir = (os.path.join(HISTORY_DIR, "subscriptions-redacted")
+                            if args.redact_subscriptions else None)
         written = export_group_configs(export_names, by_name, prod_rules,
-                                       insecure=args.insecure, dns=dns)
+                                       out_dir=subscription_dir,
+                                       insecure=args.insecure, dns=dns,
+                                       redact_credentials=args.redact_subscriptions)
         for g, path, n in written:
-            log(f"D层 订阅 [{g}]：{path}（{n} 节点）")
+            label = "分享版订阅" if args.redact_subscriptions else "订阅"
+            log(f"D层 {label} [{g}]：{path}（{n} 节点）")
         result["subscriptions"] = {g: path for g, path, _ in written}
     elif args.dry_run:
         log("dry-run：跳过 D 层订阅写盘")

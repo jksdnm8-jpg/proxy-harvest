@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "proxy-harvest"
-version = "0.0.4"
+version = "0.0.5"
 description = "Harvest, probe and safely apply untrusted proxy subscriptions to mihomo"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = ["PyYAML>=6.0,<7.0"]
 classifiers = [
   "Programming Language :: Python :: 3",
@@ -16,6 +16,7 @@ classifiers = [
 
 [project.scripts]
 proxy-harvest = "proxy_harvest:main"
+dns-probe = "dns_probe:main"
 
 [tool.setuptools]
-py-modules = ["proxy_harvest", "configgen", "mock_mihomo", "compat_matrix"]
+py-modules = ["proxy_harvest", "configgen", "mock_mihomo", "compat_matrix", "dns_probe"]
