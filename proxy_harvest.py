@@ -41,6 +41,7 @@ import argparse
 import base64
 import codecs
 import configgen
+import contextlib
 import csv
 import datetime
 import hashlib
@@ -1340,48 +1341,50 @@ def make_sources_only_config(proxies, rules=None, insecure=False, dns=None):
     return configgen.build_sources_config(proxies, rules, insecure=insecure, dns=dns)
 
 
-def write_yaml(path, cfg):
-    """原子写入：先写同目录 .tmp，再 os.replace 覆盖。
-    避免写到一半崩溃留下损坏的配置。"""
+@contextlib.contextmanager
+def _atomic_path(path):
+    """为每次写入独占同目录临时文件，成功后原子替换目标。"""
     d = os.path.dirname(path) or "."
     os.makedirs(d, exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.tmp"
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.",
+                               suffix=".tmp", dir=d)
+    os.close(fd)
     try:
+        yield tmp
+        # Windows 并发替换同一目标时可能短暂返回共享/访问冲突。
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError as e:
+                if getattr(e, "winerror", None) not in (5, 32, 33) or attempt == 4:
+                    raise
+                time.sleep(0.01 * (2 ** attempt))
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def write_yaml(path, cfg):
+    """使用独占临时文件原子写入，失败时保留原配置。"""
+    with _atomic_path(path) as tmp:
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             yaml.safe_dump(cfg, f, allow_unicode=True, sort_keys=False)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
 
 
 def copy_file_atomic(src, dst):
     """复制到同目录临时文件后 os.replace，避免回滚留下半截生产配置。"""
-    d = os.path.dirname(dst) or "."
-    os.makedirs(d, exist_ok=True)
-    tmp = f"{dst}.{os.getpid()}.tmp"
-    try:
+    with _atomic_path(dst) as tmp:
         shutil.copy2(src, tmp)
-        os.replace(tmp, dst)
-    finally:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
 
 
 def write_csv_atomic(path, header, rows):
     """CSV 原子写入：避免进程中断时把 latest.csv / latest_daily.csv 写截断。"""
-    d = os.path.dirname(path) or "."
-    os.makedirs(d, exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    try:
+    with _atomic_path(path) as tmp:
         with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
             w = csv.writer(f)
             w.writerow(header)
@@ -1389,13 +1392,6 @@ def write_csv_atomic(path, header, rows):
                 w.writerow(r)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
     return path
 
 
@@ -1870,23 +1866,16 @@ def save_source_state(sources):
     normalized = normalize_source_map(sources)
     payload = {"updated_ts": datetime.datetime.now().isoformat(timespec="seconds"),
                "sources": normalized}
-    tmp = f"{SOURCE_STATE_FILE}.{os.getpid()}.tmp"
     try:
-        os.makedirs(os.path.dirname(SOURCE_STATE_FILE), exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, SOURCE_STATE_FILE)
+        with _atomic_path(SOURCE_STATE_FILE) as tmp:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
         return True
     except Exception as e:
         # 不再静默：写失败会让突变基线停在旧值，至少留下可排查的痕迹
         log(f"  ⚠ 源状态写入失败：{type(e).__name__}")
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
         return False
 
 
@@ -2211,7 +2200,7 @@ def export_group_configs(passed, by_name, rules, out_dir=None, insecure=False,
                           insecure=insecure, dns=dns)
         if redact_credentials:
             for proxy in cfg.get("proxies", []):
-                for key in ("password", "uuid", "obfs-password"):
+                for key in ("password", "uuid", "obfs-password", "protocol-param"):
                     if key in proxy:
                         proxy[key] = "REDACTED"
         write_yaml(path, cfg)
@@ -2321,10 +2310,10 @@ def _parse_iso_ts(value):
     """解析历史里的 ISO 时间；坏值返回 None，调用方跳过而不是猜。"""
     try:
         dt = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except (TypeError, ValueError):
+        if dt.tzinfo is not None:
+            dt = dt.astimezone().replace(tzinfo=None)
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
-    if dt.tzinfo is not None:
-        dt = dt.astimezone().replace(tzinfo=None)
     return dt
 
 
@@ -4090,22 +4079,11 @@ def _write_json_result(args, result):
     if not getattr(args, "json_out", None):
         return None
     path = os.path.abspath(args.json_out)
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    try:
+    with _atomic_path(path) as tmp:
         with codecs.open(tmp, "w", "utf-8") as f:
             json.dump(result, f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
     log(f"JSON 结果：{path}")
     return path
 

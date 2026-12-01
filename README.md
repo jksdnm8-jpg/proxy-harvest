@@ -136,6 +136,10 @@ python proxy_harvest.py --apply --no-health-check
 `restore_backup()` 恢复落地前配置并返回失败。边界：它验证的是“这套配置能出网”，
 **不会重启或重载生产 mihomo 进程**；生产进程仍需你自行重启/重载后生效。这一点在报告里也会写明。
 
+配置、CSV/JSON、来源状态和备份复制使用每次独占的同目录临时文件；写入或替换失败会保留原目标并清理临时文件。
+Windows 遇到短暂的共享/访问冲突时最多尝试 5 次，仍失败则报告错误。同一目标的并发写入以最后成功替换的版本为准。
+POSIX 上新建的文本文件使用 `0600` 权限；备份复制保留源文件权限。
+
 ## 显式 DNS
 
 ```bash
@@ -186,12 +190,17 @@ python -m unittest test_parse -v
 python test_parse.py
 ```
 
-单元测试 222 项；Windows、Ubuntu 和 macOS CI 运行回归，Windows 跳过 1 个 POSIX 权限用例。覆盖 8 种协议解析器、host:port 与 IPv6、畸形输入容错、必填字段校验、
+单元测试 238 项；Windows、Ubuntu 和 macOS CI 运行回归，Windows 跳过 2 个 POSIX 权限用例。覆盖 8 种协议解析器、host:port 与 IPv6、畸形输入容错、必填字段校验、
 协议分组、质量评分、配置清洗/重名去重/端点去重、死节点末尾连续失败段、`--insecure` 传播、
 原子写入、传输层字段、SS 插件、hy2 混淆、`mihomo -t` 预检二分剔除、清理/归档/回滚安全、
 curl 参数加固、抓取体积上限、内容完整性（含未决三态）、出口信息解析与 trust 降权、DNS 配置、
 来源状态/突变检测/信誉排序、来源 URL 隐私、探测 URL 日志脱敏、mock 内核预检与临时实例、落地健康检查与回滚、配置生成层、OS 文件锁、
-dry-run 写盘边界、保留名与零通过组订阅清理、临时实例 geo 数据复制、来源字段剥离与坏时间戳过滤。
+dry-run 写盘边界、保留名与零通过组订阅清理、临时实例 geo 数据复制、来源字段剥离、越界时区时间戳过滤、
+SSR 认证参数脱敏、并发原子写入与替换失败恢复、兼容矩阵参数校验。
+
+CI 另在 Windows 和 Ubuntu 构建并安装 wheel，再用 `python -I tools/check_installed.py` 验证 5 个模块来自安装环境、
+模块版本与安装元数据一致，以及 `proxy-harvest` / `dns-probe` 两个 CLI 入口可启动。手动运行该检查前，需先将 wheel
+安装到当前 Python 环境；源码或 editable 安装不能代替这项验证。
 
 ```bash
 # 假内核 + 真实内核一起跑矩阵
@@ -207,6 +216,9 @@ python compat_matrix.py --mihomo mock_mihomo.py --only ss,vless --json-out compa
 `dns-fake-ip` / `groups` / `listeners`。CI 使用 mock 内核生成 `compat.json`；真实内核矩阵可在本机用
 `compat_matrix.py` 生成，不随仓库提交。本机验证记录见
 [VALIDATION-v0.0.4.md](VALIDATION-v0.0.4.md)。
+
+`--only` 必须包含至少一个已知用例名；未知名称或空筛选以退出码 2 拒绝，避免拼写错误后误跑完整矩阵。
+`--timeout` 必须为有限正数；直接调用 `run_matrix()` 时，空内核列表、空用例集和无效超时会抛出 `ValueError`。
 
 ## 配置
 
@@ -319,7 +331,7 @@ python proxy_harvest.py --keep 15 --serial-verify
 | `--verify-content-text` | 期望响应体固定文本；与 sha256 二选一 |
 | `--verify-https-url` | 额外 HTTPS 探测地址；复用同一期望哈希 |
 | `--exit-info` | 深验时记录出口 IP/ASN/地理信息；默认关闭 |
-| `--redact-subscriptions` | 把导出订阅中的 `password` / `uuid` / `obfs-password` 替换为 `REDACTED`，写入 `history/subscriptions-redacted/` |
+| `--redact-subscriptions` | 把导出订阅中的 `password` / `uuid` / `obfs-password` / `protocol-param` 替换为 `REDACTED`，写入 `history/subscriptions-redacted/` |
 | `--no-health-check` | 落地后跳过健康检查（默认开启，失败自动回滚） |
 | `--dns-mode explicit` | 写显式 `dns` 段；默认 `off` 沿用现状 |
 | `--dns-servers` | 显式 DNS 的 nameserver，逗号分隔 |
@@ -338,7 +350,8 @@ python proxy_harvest.py --keep 15 --serial-verify
 
 > D 层默认导出包含第三方节点的凭据，仅限本机使用。不要公开分发 `history/subscriptions/` 或生产
 > `config.yaml`。需要分享配置时使用 `--redact-subscriptions`；它会生成结构完整但凭据被替换的副本，
-> 该副本不能直接连接节点。
+> 该副本不能直接连接节点。脱敏仅覆盖上述 4 个顶层字段，包括 SSR 可能携带认证信息的 `protocol-param`；
+> 不会审计节点名称、地址或其他自定义字段，公开前仍需检查这些内容。
 
 ## 安全设计
 

@@ -36,6 +36,28 @@ jobs:
       - run: python -m pip install -e .
       - run: python -m unittest test_parse
 
+  package:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+      - run: python -m pip wheel --no-deps --wheel-dir wheelhouse .
+      - name: Install built wheel
+        shell: python
+        run: |
+          from pathlib import Path
+          import subprocess
+          import sys
+          wheel, = Path("wheelhouse").glob("*.whl")
+          subprocess.run([sys.executable, "-m", "pip", "install", str(wheel)], check=True)
+      - name: Check installed modules and CLI entry points
+        run: python -I tools/check_installed.py
+
   compat:
     runs-on: ubuntu-latest
     steps:

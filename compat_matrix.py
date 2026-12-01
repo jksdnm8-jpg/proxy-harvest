@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -103,12 +104,17 @@ def run_case(binary: str, name: str, factory: Callable[[], Dict[str, Any]],
 
 def run_matrix(binaries: List[str], cases: Dict[str, Callable[[], Dict[str, Any]]] = None,
                timeout: float = 20.0) -> Dict[str, Any]:
-    result: Dict[str, Any] = {"binaries": [], "cases": list((cases or CASES).keys())}
+    cases = CASES if cases is None else cases
+    if not binaries or not cases:
+        raise ValueError("at least one kernel and one case are required")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be finite and positive")
+    result: Dict[str, Any] = {"binaries": [], "cases": list(cases.keys())}
     for b in binaries:
         result["binaries"].append({
             "path": b, "version": _version(b),
             "results": [run_case(b, n, f, timeout)
-                        for n, f in (cases or CASES).items()],
+                        for n, f in cases.items()],
         })
     return result
 
@@ -141,10 +147,15 @@ def main() -> int:
     ap.add_argument("--md-out", default=None)
     ap.add_argument("--only", default=None, help="comma-separated case names")
     args = ap.parse_args()
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        ap.error("--timeout must be finite and positive")
     bins = args.mihomo or [os.environ.get("PH_MIHOMO", "mihomo")]
     cases = CASES
-    if args.only:
+    if args.only is not None:
         wanted = [x.strip() for x in args.only.split(",") if x.strip()]
+        unknown = sorted(set(wanted) - CASES.keys())
+        if not wanted or unknown:
+            ap.error("--only must contain known case names: " + ", ".join(CASES))
         cases = {k: v for k, v in CASES.items() if k in wanted}
     result = run_matrix(bins, cases, args.timeout)
     text = to_markdown(result)

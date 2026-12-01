@@ -1801,6 +1801,59 @@ class TestConfigLayer(unittest.TestCase):
 
 
 class TestCompatMatrix(unittest.TestCase):
+    def test_cli_rejects_unknown_and_empty_filters(self):
+        import compat_matrix
+        import contextlib
+        import io
+        for selection in ("typo", "ss,typo", "", " , "):
+            with self.subTest(selection=selection), \
+                    patch("sys.argv", ["compat_matrix.py", "--only", selection]), \
+                    patch.object(compat_matrix, "run_matrix") as runner, \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as error:
+                compat_matrix.main()
+            self.assertEqual(error.exception.code, 2)
+            runner.assert_not_called()
+
+    def test_cli_rejects_invalid_timeout(self):
+        import compat_matrix
+        import contextlib
+        import io
+        for timeout in ("0", "-1", "nan", "inf", "-inf"):
+            with self.subTest(timeout=timeout), \
+                    patch("sys.argv", ["compat_matrix.py", "--timeout=" + timeout]), \
+                    patch.object(compat_matrix, "run_matrix") as runner, \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as error:
+                compat_matrix.main()
+            self.assertEqual(error.exception.code, 2)
+            runner.assert_not_called()
+
+    def test_cli_preserves_selected_subset(self):
+        import compat_matrix
+        import contextlib
+        import io
+        result = {"binaries": [{"path": "mock", "version": "mock", "results": [
+            {"case": "ss", "ok": True}]}], "cases": ["ss"]}
+        with patch("sys.argv", ["compat_matrix.py", "--only", " ss,ss "]), \
+                patch.object(compat_matrix, "run_matrix", return_value=result) as runner, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(compat_matrix.main(), 0)
+        self.assertEqual(list(runner.call_args.args[1]), ["ss"])
+
+    def test_api_rejects_empty_matrix(self):
+        import compat_matrix
+        for binaries, cases in (([], None), (["mock"], {})):
+            with self.subTest(binaries=binaries, cases=cases), \
+                    self.assertRaises(ValueError):
+                compat_matrix.run_matrix(binaries, cases)
+
+    def test_api_rejects_invalid_timeout(self):
+        import compat_matrix
+        for timeout in (0, -1, float("nan"), float("inf")):
+            with self.subTest(timeout=timeout), self.assertRaises(ValueError):
+                compat_matrix.run_matrix(["mock"], timeout=timeout)
+
     def test_mock_matrix_ss_case(self):
         import compat_matrix
         mock = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -2677,6 +2730,179 @@ class TestReleaseRegressions(unittest.TestCase):
         a = {"name": "a", "type": "SS", "server": "Host.Example", "port": "8388"}
         b = {"name": "b", "type": "ss", "server": "host.example", "port": 8388}
         self.assertEqual(m.dedupe_endpoints([a, b]), [a])
+
+
+class TestMaintenancePrivacy(unittest.TestCase):
+    def test_ssr_auth_parameter_is_redacted_without_changing_original(self):
+        node = {"name": "ssr", "type": "ssr", "server": "example.test", "port": 443,
+                "cipher": "aes-256-cfb", "password": "sample-password",
+                "protocol": "auth_sha1_v4", "obfs": "plain",
+                "protocol-param": "12345:sample-auth", "obfs-param": "example.test"}
+        with tempfile.TemporaryDirectory(prefix="ph-redact-ssr-") as out:
+            for redacted in (True, False):
+                written = m.export_group_configs(["ssr"], {"ssr": node},
+                    ["MATCH,PROXY"], out_dir=out, redact_credentials=redacted)
+                self.assertEqual(len(written), 2)
+                for _, path, _ in written:
+                    with open(path, encoding="utf-8") as f:
+                        exported = m.yaml.safe_load(f)["proxies"][0]
+                    self.assertEqual(exported["protocol-param"],
+                        "REDACTED" if redacted else node["protocol-param"])
+                    self.assertEqual(exported["password"],
+                        "REDACTED" if redacted else node["password"])
+                    self.assertEqual(exported["obfs-param"], "example.test")
+        self.assertEqual(node["protocol-param"], "12345:sample-auth")
+        self.assertEqual(node["password"], "sample-password")
+
+
+class TestMaintenanceAtomicWrites(unittest.TestCase):
+    def test_concurrent_writers_use_distinct_temporary_paths(self):
+        import threading
+        from types import SimpleNamespace
+        for kind in ("yaml", "csv", "json", "copy", "state"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "output")
+                sources = [os.path.join(tmp, f"source{i}") for i in range(2)]
+                for i, source in enumerate(sources):
+                    with open(source, "w", encoding="utf-8") as f:
+                        json.dump({"writer": i}, f)
+                barrier = threading.Barrier(2, timeout=10)
+                temporary_paths = []
+                replace = os.replace
+
+                def simultaneous_replace(src, dst):
+                    if src not in temporary_paths:
+                        temporary_paths.append(src)
+                        barrier.wait()
+                    return replace(src, dst)
+
+                def write(i):
+                    if kind == "yaml":
+                        return m.write_yaml(path, {"writer": i})
+                    if kind == "csv":
+                        return m.write_csv_atomic(path, ["writer"], [[i]])
+                    if kind == "json":
+                        return m._write_json_result(SimpleNamespace(json_out=path),
+                                                    {"writer": i})
+                    if kind == "copy":
+                        return m.copy_file_atomic(sources[i], path)
+                    return m.save_source_state({f"https://source{i}.example": {"count": i}})
+
+                with patch.object(m.os, "replace", side_effect=simultaneous_replace), \
+                        patch.object(m, "SOURCE_STATE_FILE", path), patch.object(m, "log"), \
+                        m.ThreadPoolExecutor(max_workers=2) as executor:
+                    results = list(executor.map(write, range(2)))
+                if kind == "state":
+                    self.assertEqual(results, [True, True])
+                self.assertEqual(len(set(temporary_paths)), 2)
+                with open(path, encoding="utf-8-sig") as f:
+                    if kind == "csv":
+                        self.assertIn(f.read(), ("writer\n0\n", "writer\n1\n"))
+                    else:
+                        payload = m.yaml.safe_load(f)
+                        self.assertIsInstance(payload, dict)
+                        if kind != "state":
+                            self.assertIn(payload["writer"], (0, 1))
+                self.assertFalse(any(fn.endswith(".tmp") for fn in os.listdir(tmp)))
+
+    def test_windows_sharing_error_is_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.yaml")
+            replace = os.replace
+            busy = PermissionError("sharing conflict")
+            busy.winerror = 32
+            attempts = []
+
+            def transient_replace(src, dst):
+                attempts.append(src)
+                if len(attempts) < 3:
+                    raise busy
+                return replace(src, dst)
+
+            with patch.object(m.os, "replace", side_effect=transient_replace), \
+                    patch.object(m.time, "sleep") as sleep:
+                m.write_yaml(path, {"value": 1})
+            self.assertEqual(len(attempts), 3)
+            self.assertEqual(sleep.call_count, 2)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(m.yaml.safe_load(f), {"value": 1})
+
+    def test_windows_sharing_retries_are_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.yaml")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("original")
+            busy = PermissionError("sharing conflict")
+            busy.winerror = 5
+            with patch.object(m.os, "replace", side_effect=busy) as replace, \
+                    patch.object(m.time, "sleep"), self.assertRaises(PermissionError):
+                m.write_yaml(path, {"value": 1})
+            self.assertEqual(replace.call_count, 5)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "original")
+            self.assertEqual(os.listdir(tmp), ["config.yaml"])
+
+    def test_preexisting_legacy_temp_is_not_touched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.yaml")
+            legacy = f"{path}.{os.getpid()}.tmp"
+            with open(legacy, "w", encoding="utf-8") as f:
+                f.write("unrelated file")
+            m.write_yaml(path, {"value": 1})
+            with open(legacy, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "unrelated file")
+
+    def test_replace_failure_preserves_original_and_cleans_temp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.yaml")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("original")
+            with patch.object(m.os, "replace", side_effect=OSError("replace failed")), \
+                    self.assertRaises(OSError):
+                m.write_yaml(path, {"value": 1})
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "original")
+            self.assertEqual(os.listdir(tmp), ["config.yaml"])
+
+    def test_serialization_failure_preserves_original_and_cleans_temp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.yaml")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("original")
+            with patch.object(m.yaml, "safe_dump", side_effect=ValueError("bad data")), \
+                    self.assertRaises(ValueError):
+                m.write_yaml(path, {})
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "original")
+            self.assertEqual(os.listdir(tmp), ["config.yaml"])
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions only")
+    def test_new_yaml_is_private(self):
+        import stat
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.yaml")
+            m.write_yaml(path, {"password": "sample"})
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+
+class TestMaintenanceTimestamps(unittest.TestCase):
+    def test_out_of_range_timezone_conversion_is_ignored(self):
+        for value in ("0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-14:00"):
+            with self.subTest(value=value):
+                self.assertIsNone(m._parse_iso_ts(value))
+
+    def test_normal_timezone_conversion_is_preserved(self):
+        value = "2026-12-01T00:00:00+00:00"
+        expected = datetime.datetime.fromisoformat(value).astimezone().replace(tzinfo=None)
+        self.assertEqual(m._parse_iso_ts(value), expected)
+
+    def test_history_window_skips_out_of_range_timestamps(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m, "HISTORY_DIR", tmp):
+            with open(os.path.join(tmp, "proxy-202612.jsonl"), "w", encoding="utf-8") as f:
+                for ts in ("0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-14:00",
+                           datetime.datetime.now().isoformat()):
+                    f.write(json.dumps({"ts": ts, "ok": True}) + "\n")
+            self.assertEqual(len(m.read_history(days=7)), 1)
 
 
 if __name__ == "__main__":
